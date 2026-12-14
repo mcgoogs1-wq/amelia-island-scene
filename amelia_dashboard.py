@@ -51,6 +51,11 @@ DEFAULT_CONFIG = {
                          "restaurants, and local news for Amelia Island and "
                          "Fernandina Beach, Florida. Updated throughout the day."),
     "days_ahead": 7,
+    # other places to find events, shown as links under the Events list
+    "event_links": [
+        {"label": "More Nassau County events on BaseLocal",
+         "url": "https://baselocal.com/fl/nassau-county/events/"},
+    ],
     "output_file": "output/index.html",
     "open_after_run": False,
     "contact_email": "amelia-island-scene dashboard",
@@ -1993,6 +1998,14 @@ def _render_tides(by_day: dict, curve: dict, days: int) -> str:
     return "".join(blocks) if blocks else _render_tides_plain(by_day, days)
 
 
+def _event_links_html(cfg: dict) -> str:
+    links = "".join(
+        f'<a class="morelink" href="{esc(x["url"])}" target="_blank" '
+        f'rel="noopener">{esc(x["label"])} ↗</a>'
+        for x in cfg.get("event_links", []) if x.get("url") and x.get("label"))
+    return f'<div class="morelinks">{links}</div>' if links else ""
+
+
 def render_html(cfg: dict, data: dict) -> str:
     loc = esc(cfg["location_name"])
     generated = now_local().strftime("%A, %B %-d, %Y · %-I:%M %p ET")
@@ -2123,7 +2136,8 @@ def render_html(cfg: dict, data: dict) -> str:
                           lead=f"{shows} shows over the next {days} days across "
                                f"local venues 🎉", extra="hero"))
         + _panel("events",
-                 _section("#9b5de5", "📅", "Other Events This Week", events_html))
+                 _section("#9b5de5", "📅", "Other Events This Week",
+                          events_html + _event_links_html(cfg)))
         + _panel("news",
                  _section("#00a6fb", "📰", "Local News", news_html,
                           lead="Fresh Amelia Island &amp; Fernandina Beach headlines."))
@@ -2513,6 +2527,12 @@ _CSS = """
   .whalf .wemoji{ font-size:1.7rem; line-height:1.25; margin:2px 0 1px; }
   .whalf .wtemp{ font-family:"Fredoka",sans-serif; font-size:1.2rem; font-weight:700; }
   .whalf .wshort{ font-size:.68rem; font-weight:700; line-height:1.25; opacity:.9; margin-top:2px; }
+
+  .morelinks{ display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
+  .morelink{ font-weight:800; font-size:.86rem; color:var(--accent); text-decoration:none;
+    border:1px solid color-mix(in srgb,var(--accent) 40%, transparent);
+    padding:6px 14px; border-radius:999px; }
+  .morelink:hover{ background:color-mix(in srgb,var(--accent) 12%, transparent); }
 
   .trow{ display:flex; gap:12px; padding:10px 0; border-bottom:1px solid var(--line); }
   .trow:last-child{ border-bottom:none; }
