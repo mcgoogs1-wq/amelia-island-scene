@@ -868,6 +868,20 @@ def fetch_restaurants(cfg: dict) -> list[dict]:
         _save_geocode_cache(geo)
         logging.info("Restaurants: forward-geocoded %d addresses", len(need))
 
+    # map positions for entries that have an address but no coordinates (your
+    # custom ones); results are cached, so this only costs time once per address
+    located = 0
+    for it in items:
+        if it.get("lat") is not None and it.get("lon") is not None:
+            continue
+        pos = _address_coords(it.get("street", ""), it["name"], ua, geo)
+        if pos:
+            it["lat"], it["lon"], it["approx"] = pos
+            located += 1
+    if located:
+        _save_geocode_cache(geo)
+        logging.info("Restaurants: placed %d more on the map", located)
+
     items.sort(key=lambda x: x["name"].lower())
     return items
 
@@ -897,9 +911,17 @@ def _custom_restaurant(entry) -> dict | None:
         "amenity": amenity,
         "url": url,
         "yelp": (entry.get("yelp") or "").strip(),   # optional exact Yelp page
-        "lat": None,
-        "lon": None,
+        # optional hand-set map position, overriding the address lookup
+        "lat": _num(entry.get("lat")),
+        "lon": _num(entry.get("lon")),
     }
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _restaurant_record(name: str, t: dict, lat=None, lon=None) -> dict:
@@ -1037,6 +1059,108 @@ def _forward_address(name: str, ua: str, cache: dict) -> str:
         logging.warning("Forward geocode failed for %s: %s", name, ex)
     cache[key] = addr
     return addr
+
+
+def _clean_street(street: str) -> str:
+    """Strip notes a geocoder can't use: '(at Sadler Road)', 'Lot B', 'Suite 2'."""
+    s = re.sub(r"\([^)]*\)", "", street or "")
+    s = re.sub(r",?\s*\b(?:lot|unit|suite|ste)\s*\w+\b", "", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip(" ,")
+
+
+# a bit wider than the island so the few mainland (Yulee) places still resolve
+_GEO_VIEWBOX = "-81.65,30.78,-81.38,30.45"
+_ROAD_TYPES = {"road", "residential", "tertiary", "secondary", "primary",
+               "unclassified", "service", "pedestrian", "footway", "trunk",
+               "motorway", "living_street", "street"}
+_GEO_VERSION = "pt2:"     # bump to discard every cached position
+
+
+def _census_coords(address: str):
+    """(lat, lon) from the US Census Bureau geocoder, or None if no match.
+    It interpolates along street segments by house number, which beats
+    OpenStreetMap's road-centre fallback (median error ~60 m on this island).
+    Raises on network errors so callers don't cache a transient failure."""
+    time.sleep(0.3)
+    r = requests.get(
+        "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress",
+        params={"address": address, "benchmark": "Public_AR_Current",
+                "format": "json"}, timeout=30)
+    r.raise_for_status()
+    m = r.json().get("result", {}).get("addressMatches", [])
+    return (float(m[0]["coordinates"]["y"]), float(m[0]["coordinates"]["x"])) if m else None
+
+
+def _nominatim(q: str, ua: str) -> dict | None:
+    time.sleep(1.1)  # Nominatim asks for at most 1 request/second
+    r = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={"q": q, "format": "jsonv2", "addressdetails": 1, "limit": 1,
+                "countrycodes": "us", "viewbox": _GEO_VIEWBOX, "bounded": 1},
+        headers={"User-Agent": ua}, timeout=25)
+    r.raise_for_status()
+    res = r.json()
+    return res[0] if res else None
+
+
+def _address_coords(street: str, name: str, ua: str, cache: dict):
+    """(lat, lon, approximate) for a restaurant, or None.
+
+    Order: Census house-number match -> OpenStreetMap address point -> the
+    business's own OpenStreetMap listing -> road-level match (approximate).
+    'approximate' means near the right block rather than on the door. Results,
+    misses included, are cached so hourly builds don't repeat lookups; edit the
+    address and it is looked up again."""
+    base = _clean_street(street)
+    if not base:
+        return None
+    key = _GEO_VERSION + base.lower() + "|" + name.lower()
+    if key in cache:
+        hit = cache[key]
+        return tuple(hit) if hit else None
+    numbered = bool(re.match(r"^\d", base))
+    found = None
+    try:
+        if numbered:
+            for city in ("Fernandina Beach", "Yulee"):
+                c = _census_coords(f"{base}, {city}, FL")
+                if c:
+                    found = (c[0], c[1], False)
+                    break
+        road_hit = None
+        if not found:
+            for city in ("Fernandina Beach", "Yulee"):
+                h = _nominatim(f"{base}, {city}, FL", ua)
+                if h:
+                    is_road = (h.get("addresstype") in _ROAD_TYPES
+                               or h.get("type") in _ROAD_TYPES)
+                    if numbered and not is_road:
+                        found = (float(h["lat"]), float(h["lon"]), False)
+                    else:
+                        road_hit = (float(h["lat"]), float(h["lon"]), True)
+                    break
+        if not found:
+            # the business itself, if OpenStreetMap lists it as a place
+            first = re.sub(r"[^a-z0-9 ]", "", name.lower()).split()[:1]
+            h = _nominatim(f"{name}, Fernandina Beach, FL", ua)
+            if (h and h.get("category") in ("amenity", "shop", "tourism")
+                    and first and first[0] in h.get("display_name", "").lower()):
+                found = (float(h["lat"]), float(h["lon"]), False)
+        if not found:
+            found = road_hit
+        if not found and numbered:
+            # house number unknown to every database: settle for the road
+            road_only = re.sub(r"^\d+\s+", "", base)
+            for city in ("Fernandina Beach", "Yulee"):
+                h = _nominatim(f"{road_only}, {city}, FL", ua)
+                if h:
+                    found = (float(h["lat"]), float(h["lon"]), True)
+                    break
+    except Exception as ex:  # noqa: BLE001
+        logging.warning("Address lookup failed for %r: %s", base, ex)
+        return None          # transient: don't cache, try again next build
+    cache[key] = list(found) if found else None
+    return found
 
 
 # --------------------------------------------------------------------------
@@ -2291,12 +2415,31 @@ def _restaurant_cats(cuisine: str) -> list[str]:
     return slugs or ["other"]
 
 
+_CAT_COLORS = {
+    "american": "#e8590c", "seafood": "#1971c2", "pizza": "#c92a2a",
+    "italian": "#2b8a3e", "latin": "#f59f00", "asian": "#9c36b5",
+    "indian": "#d6336c", "bbq": "#7b4a1e", "bar": "#364fc7",
+    "cafe": "#0b7285", "brunch": "#8f9b0a", "deli": "#66a80f",
+    "market": "#868e96", "other": "#495057",
+}
+_ISLAND_BOX = (30.50, -81.49, 30.73, -81.43)   # south, west, north, east
+_LEAFLET = {
+    "css": "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css",
+    "css_sri": "sha384-c6Rcwz4e4CITMbu/NBmnNS8yN2sC3cUElMEMfP3vqqKFp7GOYaaBBCqmaWBjmkjb",
+    "js": "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js",
+    "js_sri": "sha384-NElt3Op+9NBMCYaef5HxeJmU4Xeard/Lku8ek6hoPTvYkQPh3zLIrJP7KiRocsxO",
+}
+
+
 def _render_restaurants(items: list[dict]) -> str:
     if not items:
         return '<p class="muted">Restaurant list unavailable right now.</p>'
     type_label = {"cafe": "Café", "fast_food": "Fast food"}
     cards = []
     counts: dict[str, int] = {}
+    points: list[dict] = []
+    unplotted: list[str] = []
+    s_, w_, n_, e_ = _ISLAND_BOX
     for r in items:
         cats = _restaurant_cats(r["cuisine"])
         for s in cats:
@@ -2308,28 +2451,151 @@ def _render_restaurants(items: list[dict]) -> str:
         yelp = r.get("yelp") or ("https://www.yelp.com/search?find_desc="
                                  + quote_plus(r["name"]) + "&find_loc="
                                  + quote_plus("Fernandina Beach, FL"))
+        map_btn = ""
+        if r.get("lat") is not None and r.get("lon") is not None:
+            idx = len(points)
+            points.append({
+                "i": idx, "n": r["name"], "c": tag, "s": r.get("street", ""),
+                "la": round(float(r["lat"]), 6), "lo": round(float(r["lon"]), 6),
+                "k": " ".join(cats), "p": (cats[0] if cats else "other"),
+                "y": yelp, "u": r["url"], "a": 1 if r.get("approx") else 0,
+                "o": 0 if (s_ <= float(r["lat"]) <= n_ and w_ <= float(r["lon"]) <= e_) else 1,
+            })
+            map_btn = (f'<button type="button" class="rmapbtn" data-pt="{idx}">'
+                       f'📍 Map</button>')
+        else:
+            unplotted.append(r["name"])
         cards.append(
             f'<div class="rcard" data-cats="{esc(" ".join(cats))}">'
             f'<a class="rname" href="{esc(r["url"])}" target="_blank" '
             f'rel="noopener">{esc(r["name"])}</a>{tag_html}{meta}'
-            f'<a class="ryelp" href="{esc(yelp)}" target="_blank" '
-            f'rel="noopener">Yelp ↗</a></div>')
+            f'<div class="rlinks"><a class="ryelp" href="{esc(yelp)}" '
+            f'target="_blank" rel="noopener">Yelp ↗</a>{map_btn}</div></div>')
 
     total = len(items)
     chips = [f'<button class="rf active" data-cat="all">All ({total})</button>']
     for label, slug, _keys in _RCATEGORIES:
         if counts.get(slug):
             chips.append(f'<button class="rf" data-cat="{slug}">'
-                         f'{esc(label)} ({counts[slug]})</button>')
+                         f'<span class="rdot" style="background:{_CAT_COLORS[slug]}">'
+                         f'</span>{esc(label)} ({counts[slug]})</button>')
     if counts.get("other"):
-        chips.append(f'<button class="rf" data-cat="other">Other '
+        chips.append(f'<button class="rf" data-cat="other"><span class="rdot" '
+                     f'style="background:{_CAT_COLORS["other"]}"></span>Other '
                      f'({counts["other"]})</button>')
 
     bar = (f'<div class="rbar"><div class="rcount"><strong id="r-count">{total}'
            f'</strong> locations</div><div class="rfilters">'
            + "".join(chips) + '</div></div>')
     grid = '<div class="rgrid" id="rgrid">' + "".join(cards) + "</div>"
-    return bar + grid + _RESTAURANT_JS
+    return bar + _render_map(points, unplotted, total) + grid + _RESTAURANT_JS + _map_js(points)
+
+
+def _render_map(points: list[dict], unplotted: list[str], total: int) -> str:
+    if not points:
+        return ""
+    note = f"{len(points)} of {total} shown on the map"
+    if unplotted:
+        shown = ", ".join(unplotted[:4]) + (" …" if len(unplotted) > 4 else "")
+        note += f" · not plotted (address not found): {esc(shown)}"
+    return ('<div class="rmapwrap"><div id="rmap" class="rmap" role="region" '
+            'aria-label="Map of bars and restaurants"></div>'
+            f'<p class="rmapnote">{note} · tap a pin for details · '
+            'pins with “approximate” are near the right block, not exact</p></div>')
+
+
+def _map_js(points: list[dict]) -> str:
+    if not points:
+        return ""
+    on = [p for p in points if not p["o"]]
+    pool = on or points
+    bounds = [[min(p["la"] for p in pool), min(p["lo"] for p in pool)],
+              [max(p["la"] for p in pool), max(p["lo"] for p in pool)]]
+    blob = lambda o: json.dumps(o, ensure_ascii=True).replace("</", "<\\/")
+    return (_MAP_JS.replace("__PTS__", blob(points))
+            .replace("__COLORS__", blob(_CAT_COLORS))
+            .replace("__BOUNDS__", blob(bounds))
+            .replace("__LF__", blob(_LEAFLET)))
+
+
+_MAP_JS = """<script>
+(function(){
+  var PTS=__PTS__, COLORS=__COLORS__, BOUNDS=__BOUNDS__, LF=__LF__;
+  var el=document.getElementById('rmap'); if(!el) return;
+  var map=null, group=null, markers=[], byId={}, started=false, ready=[], curCat='all';
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
+  function safe(u){return /^https?:\\/\\//i.test(u)?u:'#';}
+  function popup(p){
+    var h='<div class="rpop"><strong>'+esc(p.n)+'</strong>';
+    if(p.c) h+='<div class="rpc">'+esc(p.c)+'</div>';
+    if(p.s) h+='<div class="rps">'+esc(p.s)+(p.a?' <em>(approximate pin)</em>':'')+'</div>';
+    h+='<div class="rpl"><a href="'+esc(safe(p.u))+'" target="_blank" rel="noopener">Website ↗</a>'
+      +'<a href="'+esc(safe(p.y))+'" target="_blank" rel="noopener">Yelp ↗</a>'
+      +'<a href="https://www.google.com/maps/dir/?api=1&destination='+p.la+','+p.lo
+      +'" target="_blank" rel="noopener">Directions ↗</a></div></div>';
+    return h;
+  }
+  function whenReady(fn){ if(map) fn(); else ready.push(fn); }
+  function home(){ map.fitBounds(BOUNDS,{padding:[22,22]}); }
+  function applyFilter(cat){
+    curCat=cat; var pts=[];
+    markers.forEach(function(m){
+      var ok=(cat==='all')||(' '+m._p.k+' ').indexOf(' '+cat+' ')>=0;
+      if(ok){ group.addLayer(m); if(!m._p.o) pts.push(m.getLatLng()); } else group.removeLayer(m);
+    });
+    if(cat==='all'||!pts.length) home();
+    else map.fitBounds(L.latLngBounds(pts),{padding:[40,40],maxZoom:16});
+  }
+  function init(){
+    map=L.map(el,{scrollWheelZoom:false,zoomSnap:0.25,zoomDelta:0.5});
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,
+      attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+    group=L.layerGroup().addTo(map);
+    PTS.forEach(function(p){
+      var m=L.circleMarker([p.la,p.lo],{radius:8,weight:2.5,color:'#fff',
+        fillColor:COLORS[p.p]||COLORS.other,fillOpacity:.95});
+      m._p=p; m.bindPopup(popup(p),{maxWidth:270}); m.bindTooltip(p.n,{direction:'top',offset:[0,-6]});
+      group.addLayer(m); markers.push(m); byId[p.i]=m;
+    });
+    map.on('click',function(){ map.scrollWheelZoom.enable(); });
+    el.addEventListener('mouseleave',function(){ map.scrollWheelZoom.disable(); });
+    applyFilter(curCat);
+    ready.splice(0).forEach(function(f){ f(); });
+  }
+  function load(){
+    var css=document.createElement('link'); css.rel='stylesheet'; css.href=LF.css;
+    css.integrity=LF.css_sri; css.crossOrigin=''; document.head.appendChild(css);
+    var js=document.createElement('script'); js.src=LF.js; js.integrity=LF.js_sri;
+    js.crossOrigin=''; js.onload=init;
+    js.onerror=function(){ el.innerHTML='<p class="muted" style="padding:16px">The map could not be loaded right now.</p>'; };
+    document.head.appendChild(js);
+  }
+  function check(){
+    if(!started && el.offsetWidth>0){ started=true; load(); }
+    else if(map){ map.invalidateSize(); }
+  }
+  if('ResizeObserver' in window){ new ResizeObserver(check).observe(el); }
+  else { window.addEventListener('resize',check); }
+  check();
+  [].slice.call(document.querySelectorAll('.rf')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var cat=b.getAttribute('data-cat'); curCat=cat; if(map) applyFilter(cat);
+    });
+  });
+  [].slice.call(document.querySelectorAll('.rmapbtn')).forEach(function(b){
+    b.addEventListener('click',function(){
+      var id=b.getAttribute('data-pt');
+      el.scrollIntoView({behavior:'smooth',block:'center'});
+      whenReady(function(){
+        var m=byId[id]; if(!m) return;
+        if(!group.hasLayer(m)) group.addLayer(m);
+        map.setView(m.getLatLng(),17); m.openPopup();
+      });
+    });
+  });
+})();
+</script>"""
 
 
 _RESTAURANT_JS = """<script>
@@ -2609,10 +2875,29 @@ _CSS = """
     background:color-mix(in srgb,var(--accent) 14%, transparent); color:var(--accent);
     padding:2px 9px; border-radius:999px; }
   .rmeta{ color:var(--muted); font-size:.78rem; font-weight:700; margin-top:5px; }
-  .ryelp{ margin-top:9px; font-size:.72rem; font-weight:800; color:var(--accent);
+  .rlinks{ display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
+  .ryelp, .rmapbtn{ font-size:.72rem; font-weight:800; color:var(--accent);
     text-decoration:none; border:1px solid color-mix(in srgb,var(--accent) 35%, transparent);
-    padding:2px 10px; border-radius:999px; }
-  .ryelp:hover{ background:color-mix(in srgb,var(--accent) 14%, transparent); }
+    padding:2px 10px; border-radius:999px; background:transparent; cursor:pointer;
+    font-family:inherit; line-height:1.4; }
+  .ryelp:hover, .rmapbtn:hover{ background:color-mix(in srgb,var(--accent) 14%, transparent); }
+
+  /* map of bars and restaurants */
+  .rdot{ display:inline-block; width:.62em; height:.62em; border-radius:50%;
+    margin-right:.4em; vertical-align:baseline; box-shadow:0 0 0 1.5px #fff; }
+  .rmapwrap{ margin:0 0 16px; }
+  .rmap{ height:640px; border-radius:16px; border:1px solid var(--line); overflow:hidden;
+    position:relative; z-index:0; isolation:isolate; background:#e8eef0; }
+  .rmapnote{ margin:7px 2px 0; font-size:.72rem; font-weight:700; color:var(--muted); }
+  .rpop{ font-family:"Nunito",sans-serif; }
+  .rpop strong{ font-size:.95rem; color:var(--ink); }
+  .rpop .rpc{ font-size:.74rem; font-weight:800; color:var(--accent); margin-top:2px; }
+  .rpop .rps{ font-size:.78rem; color:var(--muted); font-weight:700; margin-top:3px; }
+  .rpop .rps em{ font-style:normal; opacity:.8; }
+  .rpop .rpl{ display:flex; flex-wrap:wrap; gap:4px 12px; margin-top:8px; font-size:.78rem; font-weight:800; }
+  .rpop .rpl a{ color:var(--accent); text-decoration:none; }
+  .rpop .rpl a:hover{ text-decoration:underline; }
+  @media (max-width:640px){ .rmap{ height:460px; } }
 
   .muted{ color:var(--muted); font-weight:700; }
   @media (min-width:760px){
